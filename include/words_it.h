@@ -4,6 +4,7 @@
 
 // Matrice parole in PROGMEM / Word matrix in PROGMEM (definite in words_it.cpp)
 extern const uint8_t WORD_SONO_LE[] PROGMEM;
+extern const uint8_t WORD_HELP[] PROGMEM;
 extern const uint8_t WORD_MINUTI[] PROGMEM;
 extern const uint8_t WORD_UNA[] PROGMEM;
 extern const uint8_t WORD_DUE[] PROGMEM;

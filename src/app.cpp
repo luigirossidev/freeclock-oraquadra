@@ -12,6 +12,7 @@
 #include "presets.h"
 #include "buttons.h"
 #include "clock_display.h"
+#include "words_it.h"
 #include "scroll_text.h"
 #include "clock_colors.h"
 #include "ble_config.h"
@@ -26,6 +27,15 @@ static bool wifiConnected = false;
 static bool ntpSynced = false;
 static uint32_t lastStatusUpdate = 0;
 static uint32_t lastPinScroll = 0;
+static bool otaStarted = false;
+
+// Nuovi tentativi WiFi in background quando la rete salvata non e' raggiungibile
+// (es. dopo un blackout il router si riaccende dopo l'orologio)
+#define WIFI_RETRY_INTERVAL_MS  120000   // ogni quanto ritentare
+#define WIFI_RETRY_TIMEOUT_MS    15000   // quanto attendere la connessione
+#define WIFI_HELP_INTERVAL_MS    30000   // ogni quanto riproporre il messaggio con il PIN
+static uint32_t lastWifiRetry = 0;
+static bool wifiRetryPending = false;
 
 // Sincronizza NTP e applica la timezone configurata (da chiamare a WiFi connesso)
 static void syncTimeAndTimezone() {
@@ -39,6 +49,71 @@ static void syncTimeAndTimezone() {
     Serial.print(currentHour);
     Serial.print(":");
     Serial.println(currentMinute);
+}
+
+// Senza WiFi: messaggio scorrevole con il PIN per configurare la rete dall'app
+static void showWifiHelp() {
+    String pin = String(bleGetPinCode());
+    if (strlen(config.WIFI_SSID) == 0) {
+        ScrollText::show("APP FREECLOCK - PIN " + pin, CRGB::Yellow, 50);
+    } else {
+        ScrollText::show(ScrollText::sanitize("WIFI " + String(config.WIFI_SSID) +
+                         " NON RAGGIUNGIBILE - CONFIGURA CON APP FREECLOCK - PIN " + pin),
+                         CRGB::Yellow, 50);
+    }
+    lastPinScroll = millis();
+}
+
+static void applyBrightnessForCurrentTime();
+
+// Ora non disponibile (WiFi mai connesso): "HELP" rossa al posto dell'orologio
+static void drawHelpWord() {
+    FastLED.setBrightness(dayBrightness);  // la fascia oraria non e' nota
+    FastLED.clear();
+    ClockDisplay::displayWord(WORD_HELP, CRGB::Red);
+    FastLED.show();
+}
+
+// Da chiamare appena il WiFi risulta connesso (al boot, da BLE o da un nuovo tentativo)
+static void onWifiConnected() {
+    wifiConnected = true;
+    wifiRetryPending = false;
+    WiFi.setSleep(true);   // modem sleep necessario per la coesistenza con il BLE
+    WiFi.setAutoReconnect(true);
+    if (!otaStarted) {
+        Network::setupOTA();
+        otaStarted = true;
+    }
+    if (!ntpSynced) syncTimeAndTimezone();
+    applyBrightnessForCurrentTime();
+    FastLED.clear();
+    ClockDisplay::updateDisplay();  // via la scritta HELP, torna l'orologio
+    buzzerPlay(S_CONNECTION);
+    bleUpdateStatus();
+}
+
+// Ritenta in background la rete salvata, senza bloccare il loop
+static void handleWifiRetry() {
+    if (wifiConnected || strlen(config.WIFI_SSID) == 0) return;
+
+    if (wifiRetryPending) {
+        if (WiFi.status() == WL_CONNECTED) {
+            Serial.println("WiFi connesso al nuovo tentativo, IP " + WiFi.localIP().toString());
+            onWifiConnected();
+        } else if (millis() - lastWifiRetry > WIFI_RETRY_TIMEOUT_MS) {
+            Serial.println("Nuovo tentativo WiFi fallito");
+            WiFi.disconnect(false);  // ferma i retry del driver, mantiene le credenziali
+            wifiRetryPending = false;
+        }
+        return;
+    }
+
+    if (millis() - lastWifiRetry > WIFI_RETRY_INTERVAL_MS) {
+        lastWifiRetry = millis();
+        wifiRetryPending = true;
+        Serial.println("Nuovo tentativo WiFi a: " + String(config.WIFI_SSID));
+        WiFi.begin(config.WIFI_SSID, config.WIFI_PASSWORD);
+    }
 }
 
 // Ricalcola luminosita'/spegnimento in base alla fascia oraria corrente
@@ -106,6 +181,10 @@ void App::setup() {
    // =========================================================================
 
    // Radio WiFi inizializzata prima del BLE per una corretta coesistenza
+   // Credenziali solo in RAM: sono gia' in settings.json. Senza questo WiFi.begin()
+   // scrive in flash (cache disabilitata) e, se l'ISR RMT di FastLED scatta in quel
+   // momento, l'ESP32 va in panic ("Cache disabled but cached memory region accessed")
+   WiFi.persistent(false);
    WiFi.mode(WIFI_STA);
    WiFi.disconnect();
 
@@ -118,17 +197,15 @@ void App::setup() {
    wifiConnected = Network::connect();
 
    if (wifiConnected) {
-       Network::setupOTA();
-       syncTimeAndTimezone();
-       applyBrightnessForCurrentTime();
-       buzzerPlay(S_CONNECTION);
-   } else if (strlen(config.WIFI_SSID) == 0) {
-       // Non configurato: mostra il PIN per il pairing con l'app
-       ScrollText::show("APP FREECLOCK - PIN " + String(bleGetPinCode()), CRGB::Yellow, 50);
-       lastPinScroll = millis();
+       onWifiConnected();
+   } else {
+       // Non configurato o rete non raggiungibile: HELP e poi il PIN per l'app
+       drawHelpWord();
+       delay(3000);
+       showWifiHelp();
+       lastWifiRetry = millis();
+       bleUpdateStatus();
    }
-
-   bleUpdateStatus();
 
    // =========================================================================
    // PRESET SALVATO
@@ -154,15 +231,14 @@ static void handleBleRequests() {
         bleConfigClearReconnect();
         Serial.println("BLE: riconnessione WiFi richiesta");
         wifiConnected = false;
+        wifiRetryPending = false;
         WiFi.disconnect();
-        wifiConnected = Network::connect();
-        if (wifiConnected) {
-            Network::setupOTA();
-            if (!ntpSynced) syncTimeAndTimezone();
-            applyBrightnessForCurrentTime();
-            buzzerPlay(S_CONNECTION);
+        if (Network::connect()) {
+            onWifiConnected();
+        } else {
+            lastWifiRetry = millis();
+            bleUpdateStatus();
         }
-        bleUpdateStatus();
     }
 
     // Scansione reti WiFi richiesta dal wizard dell'app
@@ -257,11 +333,20 @@ void App::loop() {
         bleUpdateStatus();
     }
 
-// Non configurato: riproponi il PIN sulla matrice ogni 60 secondi
-    if (!wifiConnected && strlen(config.WIFI_SSID) == 0
-        && millis() - lastPinScroll > 60000) {
-        lastPinScroll = millis();
-        ScrollText::show("APP FREECLOCK - PIN " + String(bleGetPinCode()), CRGB::Yellow, 50);
+// Senza WiFi: nuovi tentativi in background e PIN riproposto sulla matrice
+    handleWifiRetry();
+    if (!wifiConnected && millis() - lastPinScroll > WIFI_HELP_INTERVAL_MS) {
+        showWifiHelp();
+    }
+
+// Ora non ancora sincronizzata: niente orologio (sarebbe mezzanotte), solo HELP
+    if (!ntpSynced) {
+        static uint32_t lastHelpDraw = 0;
+        if (millis() - lastHelpDraw > 1000) {
+            lastHelpDraw = millis();
+            drawHelpWord();
+        }
+        return;
     }
 
 // Gestione luminosita' giorno/sera e spegnimento notturno

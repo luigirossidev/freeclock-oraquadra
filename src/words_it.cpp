@@ -2,6 +2,8 @@
 
 //Definizione matrice parole in PROGMEM / Word matrix definition in PROGMEM
 const uint8_t PROGMEM WORD_SONO_LE[] = {15,14,13,12,10,9,7,6,5,8};
+// "HELP" (riga 7, condivide la E con WORD_E): mostrata quando l'ora non e' disponibile
+const uint8_t PROGMEM WORD_HELP[] = {115,116,117,118,8};
 const uint8_t PROGMEM WORD_MINUTI[] = {250,251,252,253,254,255,8};
 
 // Parole ore / Hour words

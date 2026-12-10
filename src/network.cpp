@@ -17,6 +17,7 @@ bool Network::connect() {
 
    fill_solid(leds, NUM_LEDS, CRGB::Blue);
    FastLED.show();
+   delay(20);  // la trasmissione RMT ai LED deve finire prima di avviare il WiFi
 
    Serial.println("Connessione WiFi a: " + String(config.WIFI_SSID));
    WiFi.mode(WIFI_STA);
