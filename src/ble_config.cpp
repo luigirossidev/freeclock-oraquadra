@@ -2,6 +2,7 @@
 #include <NimBLEDevice.h>
 #include <ArduinoJson.h>
 #include <WiFi.h>
+#include <vector>
 #include <esp_mac.h>
 #include <FastLED.h>
 #include "fc_config.h"
@@ -38,6 +39,7 @@ static char bleDeviceName[24] = "";
 // Flag di stato consumati dal loop principale
 static bool _bleNeedsReconnect = false;
 static bool _bleNeedsScan = false;
+static uint16_t _bleMtu = 23;  // MTU negoziato con il client connesso
 static bool _bleNeedsTimezoneUpdate = false;
 static bool _bleNeedsOTAUpdate = false;
 static bool _bleNeedsClockApply = false;
@@ -118,34 +120,89 @@ static bool parseHHMM(const String& s, uint8_t& h, uint8_t& m) {
 
 // ==================== WiFi Scan ====================
 
+// Protocollo risultati (caratteristica WIFI_SCAN, via notify):
+//   {"n":[{"s":ssid,"r":rssi,"e":enc},...],"i":<blocco>,"c":<totale blocchi>}
+// Ogni blocco sta in una notifica (MTU-3 byte). I blocchi vengono inviati in
+// ordine inverso (c-1 ... 0): il blocco 0, con le reti più forti, arriva per
+// ultimo, così le app che non conoscono "i"/"c" mostrano comunque le migliori.
+
+#define WIFI_SCAN_MAX_NETWORKS 40
+
+struct ScannedNetwork {
+    String ssid;
+    int32_t rssi;
+    String enc;
+};
+
 void performWiFiScan() {
     if (wifiScanChar == nullptr) return;
 
     WiFi.disconnect(false);  // il driver non deve essere impegnato a connettersi
     delay(100);
     int n = WiFi.scanNetworks(false, false);
-
-    JsonDocument doc;
-    JsonArray networks = doc["n"].to<JsonArray>();
-
-    // Limite per stare nei 512 byte della characteristic
-    int maxNetworks = (n > 15) ? 15 : n;
-
-    for (int i = 0; i < maxNetworks; i++) {
-        JsonObject net = networks.add<JsonObject>();
-        net["s"] = WiFi.SSID(i);
-        net["r"] = WiFi.RSSI(i);
-        net["e"] = getEncryptionType(WiFi.encryptionType(i));
+    if (n < 0) {
+        Serial.println("BLE: scansione WiFi fallita (" + String(n) + ")");
+        n = 0;
     }
 
+    // Reti ordinate per RSSI (ordine del driver): niente nascoste né SSID duplicati
+    std::vector<ScannedNetwork> found;
+    for (int i = 0; i < n && found.size() < WIFI_SCAN_MAX_NETWORKS; i++) {
+        String ssid = WiFi.SSID(i);
+        if (ssid.length() == 0) continue;
+        bool dup = false;
+        for (const auto& f : found) {
+            if (f.ssid == ssid) { dup = true; break; }
+        }
+        if (dup) continue;
+        found.push_back({ssid, WiFi.RSSI(i), getEncryptionType(WiFi.encryptionType(i))});
+    }
     WiFi.scanDelete();
 
-    String json;
-    serializeJson(doc, json);
-    wifiScanChar->setValue(json.c_str());
-    wifiScanChar->notify();
+    size_t budget = (_bleMtu > 3 ? _bleMtu - 3 : 20);
+    if (budget > 512) budget = 512;  // limite massimo di un attributo BLE
 
-    Serial.println("BLE: scansione WiFi completata, trovate " + String(n) + " reti");
+    // Suddivisione in blocchi che stanno ciascuno in una notifica
+    std::vector<String> chunks;
+    JsonDocument doc;
+    size_t idx = 0;
+    while (true) {
+        doc.clear();
+        JsonArray arr = doc["n"].to<JsonArray>();
+        doc["i"] = 99;  // segnaposto a due cifre per misurare la dimensione finale
+        doc["c"] = 99;
+        while (idx < found.size()) {
+            JsonObject net = arr.add<JsonObject>();
+            net["s"] = found[idx].ssid;
+            net["r"] = found[idx].rssi;
+            net["e"] = found[idx].enc;
+            if (measureJson(doc) > budget) {
+                arr.remove(arr.size() - 1);
+                if (arr.size() == 0) idx++;  // da sola non entra (MTU minimo): si scarta
+                break;
+            }
+            idx++;
+        }
+        if (arr.size() > 0) {
+            String part;
+            serializeJson(arr, part);
+            chunks.push_back(part);
+        }
+        if (idx >= found.size() || chunks.size() >= 99) break;
+    }
+    if (chunks.empty()) chunks.push_back("[]");
+
+    int total = chunks.size();
+    for (int c = total - 1; c >= 0; c--) {
+        String json = "{\"n\":" + chunks[c] + ",\"i\":" + String(c) + ",\"c\":" + String(total) + "}";
+        wifiScanChar->setValue(json.c_str());
+        wifiScanChar->notify();
+        if (c > 0) delay(30);  // lascia svuotare i buffer dello stack BLE
+    }
+
+    Serial.println("BLE: scansione WiFi completata, trovate " + String(n) + " reti, inviate " +
+                   String(found.size()) + " in " + String(total) + " blocchi (max " +
+                   String(budget) + " byte)");
 }
 
 // ==================== Callback ====================
@@ -520,12 +577,19 @@ void bleUpdateStatus() {
 
 class ServerCallbacks : public NimBLEServerCallbacks {
     void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
-        Serial.println("BLE: client connesso");
+        _bleMtu = connInfo.getMTU();
+        Serial.println("BLE: client connesso, MTU " + String(_bleMtu));
+    }
+
+    void onMTUChange(uint16_t MTU, NimBLEConnInfo& connInfo) override {
+        _bleMtu = MTU;
+        Serial.println("BLE: MTU cambiato a " + String(MTU));
     }
 
     void onDisconnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo, int reason) override {
         Serial.println("BLE: client disconnesso, riavvio advertising");
         _authenticated = false;
+        _bleMtu = 23;
         NimBLEDevice::getAdvertising()->start();
     }
 };
