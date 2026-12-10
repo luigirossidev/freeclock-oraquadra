@@ -4,7 +4,7 @@
 #include "led_canvas.h"
 
 // Funzione per visualizzare testo scorrevole con dimensione font dinamica / Function to display scrolling text with dynamic font size
-void ScrollText::show(String text, CRGB color, uint16_t scrollSpeed) {
+void ScrollText::show(String text, CRGB color, uint16_t scrollSpeed, bool (*stopIf)()) {
   text.toUpperCase(); // Converti tutto in maiuscolo
 
   // Aggiungi spazi all'inizio e alla fine per l'effetto di entrata/uscita / Add spaces at start and end for entry/exit effect
@@ -43,6 +43,7 @@ void ScrollText::show(String text, CRGB color, uint16_t scrollSpeed) {
 
   // Scorri il testo da destra a sinistra / Scroll text from right to left
   for (int offset = MATRIX_WIDTH; offset > -totalWidth; offset--) {
+    if (stopIf && stopIf()) break;
     FastLED.clear();
 
     // Disegna ogni carattere / Draw each character

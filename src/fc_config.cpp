@@ -5,8 +5,8 @@
 #include "state.h"
 #include "clock_colors.h"
 
-const char FIRMWARE_VERSION[] = "2.0.0";
-const int  FIRMWARE_CODE      = 15;  // deve coincidere con la versione del rilascio OTA sul server
+const char FIRMWARE_VERSION[] = "2.1.0";
+const int  FIRMWARE_CODE      = 16;  // deve coincidere con la versione del rilascio OTA sul server
 
 FcConfig config;
 

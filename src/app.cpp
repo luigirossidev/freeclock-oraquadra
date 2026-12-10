@@ -17,6 +17,7 @@
 #include "clock_colors.h"
 #include "ble_config.h"
 #include "melody_player.h"
+#include "alarm_manager.h"
 #include "daily_content.h"
 #include "ota_helper.h"
 #include "sound_effects.h"
@@ -133,12 +134,111 @@ static void applyBrightnessForCurrentTime() {
     FastLED.setBrightness(intBrightness);
 }
 
+// ==================== Sveglie ====================
+// Il task delle melodie suona la sveglia e legge i pulsanti (risponde anche con il
+// loop bloccato nello scroll); il loop avvia lo squillo, fa scorrere il messaggio,
+// riaccende il display in spegnimento notturno e gestisce il posticipo a fine squillo.
+
+static bool     alarmRinging = false;
+static int8_t   alarmRingIdx = -1;
+static uint32_t alarmRingSeq = 0;
+static String   alarmRingMsg;
+static bool     alarmButtonLock = false;      // ignora i pulsanti finche' non vengono rilasciati
+static uint32_t alarmButtonReleasedAt = 0;
+static uint32_t alarmLastCheck = 0;
+
+static bool alarmRingDone() {
+    return melodyPlayerDoneSeq() == alarmRingSeq;
+}
+
+static bool anyButtonDown() {
+#if BUTTON_LOGIC_INVERTED == 1
+    return !digitalRead(BUTTON_MODE) || !digitalRead(BUTTON_SEC);
+#else
+    return digitalRead(BUTTON_MODE) || digitalRead(BUTTON_SEC);
+#endif
+}
+
+static void alarmStartRing(const AlarmRing& ring) {
+    char hhmm[6];
+    snprintf(hhmm, sizeof(hhmm), "%02u:%02u", ring.hour, ring.minute);
+    alarmRingMsg = strlen(ring.msg) > 0 ? String(ring.msg) : String("SVEGLIA ") + hhmm;
+
+    MelodyRequest req = {};
+    req.melodyId      = ring.melody;
+    req.maxDurationMs = ALARM_RING_MAX_MS;
+    req.buttonMode    = ring.snooze ? MELODY_BTN_SNOOZE : MELODY_BTN_STOP;
+    req.seq           = ++alarmRingSeq;
+
+    if (melodyPlayerIsActive()) melodyPlayerAbort();  // la sveglia vince sul jukebox
+    melodyPlayerEnqueue(req);
+
+    alarmRinging = true;
+    alarmRingIdx = ring.idx;
+    alarmButtonLock = true;
+    alarmButtonReleasedAt = 0;
+    Serial.println("Sveglia " + String(ring.idx) + " in corso" + (ring.snooze ? " (posticipo abilitato)" : ""));
+}
+
+static void alarmEndRing() {
+    alarmRinging = false;
+    uint8_t reason = melodyPlayerEndReason();
+    Serial.println("Sveglia terminata, motivo " + String(reason));
+
+    if (reason == MELODY_END_SNOOZE) {
+        alarmSnooze(alarmRingIdx);
+        ScrollText::show("SVEGLIA POSTICIPATA DI " + String(ALARM_SNOOZE_MINUTES) + " MIN",
+                         CRGB::Yellow, scrollTextSpeedMs);
+    } else {
+        alarmClearSnooze();
+    }
+
+    // Ripristina il display: spento in fascia notturna, altrimenti l'orologio
+    FastLED.clear();
+    if (displayOff) {
+        FastLED.show();
+    } else {
+        FastLED.setBrightness(intBrightness);
+        ClockDisplay::updateDisplay();
+    }
+}
+
+// Da chiamare a ogni giro del loop; true se una sveglia sta suonando (il loop si ferma qui)
+static bool handleAlarms() {
+    if (alarmRinging && alarmRingDone()) alarmEndRing();
+
+    // Pulsanti di nuovo liberi solo dopo 300 ms dal rilascio (copre il debounce)
+    if (alarmButtonLock && !alarmRinging) {
+        if (anyButtonDown()) {
+            alarmButtonReleasedAt = 0;
+        } else if (alarmButtonReleasedAt == 0) {
+            alarmButtonReleasedAt = millis();
+        } else if (millis() - alarmButtonReleasedAt > 300) {
+            alarmButtonLock = false;
+        }
+    }
+
+    if (!alarmRinging && millis() - alarmLastCheck >= 1000) {
+        alarmLastCheck = millis();
+        AlarmRing ring = alarmCheckDue();  // niente se l'ora non e' valida
+        if (ring.idx >= 0) alarmStartRing(ring);
+    }
+
+    if (!alarmRinging) return false;
+
+    // Messaggio in loop finche' suona (anche in spegnimento notturno)
+    FastLED.setBrightness(dayBrightness);
+    ScrollText::show(alarmRingMsg, CRGB::Orange, scrollTextSpeedMs, alarmRingDone);
+    return true;
+}
+
 // Setup principale
 void App::setup() {
    Serial.begin(115200);
    Serial.println("START");
 
    Settings::begin();   // SPIFFS + caricamento configurazione
+   alarmInit();         // prima del BLE: la characteristic delle sveglie le legge
 
    // Luminosita' temporanea finche' non conosciamo l'ora
    intBrightness = dayBrightness;
@@ -189,6 +289,7 @@ void App::setup() {
    WiFi.disconnect();
 
    bleConfigInit();
+   bleUpdateStatus();   // subito leggibile dall'app (la connessione WiFi + NTP puo' richiedere decine di secondi)
 
    // =========================================================================
    // WIFI + NTP
@@ -313,7 +414,7 @@ static void handleBleRequests() {
     if (bleConfigNeedsMelodyPlay()) {
         MelodyRequest req = bleConfigGetMelody();
         bleConfigClearMelodyPlay();
-        melodyPlayerEnqueue(req);
+        if (!alarmRinging) melodyPlayerEnqueue(req);  // ignorata mentre suona una sveglia
     }
 
     // Messaggio del jukebox da far scorrere sulla matrice
@@ -331,6 +432,9 @@ void App::loop() {
 
 // Richieste arrivate via BLE dall'app FreeClock
     handleBleRequests();
+
+// Sveglie: mentre suona il resto del loop (contenuti, scroll, effetti) e' sospeso
+    if (handleAlarms()) return;
 
 // Frase/indovinello del giorno (fetch giornaliero + richieste del pulsante SEC)
     DailyContent::handle();
@@ -427,7 +531,7 @@ bool currentlySleepTime = TimeUtils::isSleepTime();
    }
 
    if(currentMillis - lastButtonCheck > 50) {
-       Buttons::check();
+       if (!alarmButtonLock) Buttons::check();  // dopo una sveglia, finche' i pulsanti non sono rilasciati
        lastButtonCheck = currentMillis;
    }
 

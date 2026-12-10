@@ -12,6 +12,8 @@
 #include "settings.h"
 #include "scroll_text.h"
 #include "daily_content.h"
+#include "alarm_manager.h"
+#include <ezTime.h>
 
 // Porting di BLEConfig.h di FreeClock, ridotto alle characteristic pertinenti
 // per Oraquadra + tre characteristic dedicate (clock, scroll, overlay digitale).
@@ -33,6 +35,11 @@
 #define CHAR_OQ_CLOCK_UUID        "FC0000D0-1234-5678-9ABC-DEFF0EEC10C0"
 #define CHAR_OQ_SCROLL_UUID       "FC0000E0-1234-5678-9ABC-DEFF0EEC10C0"
 #define CHAR_OQ_DIGITAL_UUID      "FC0000F0-1234-5678-9ABC-DEFF0EEC10C0"
+// Sveglie: su FreeClock sono FC0000D0, che qui e' gia' la characteristic clock
+#define CHAR_OQ_ALARM_UUID        "FC000100-1234-5678-9ABC-DEFF0EEC10C0"
+
+static int8_t  _melodyListPage = -1;   // -1 = lista completa (app precedenti); impostata da {"page":n}
+static uint8_t _alarmReadCursor = 0;   // k-esima sveglia restituita dalla prossima lettura; {"get":k}
 
 static char bleDeviceName[24] = "";
 
@@ -523,12 +530,14 @@ class CommandCallbacks : public NimBLECharacteristicCallbacks {
 // --- Jukebox ---
 class MelodyCallbacks : public NimBLECharacteristicCallbacks {
     // READ -> lista JSON: {"m":[{"i":0,"n":"..."},...]}
+    // La lista completa supera i 512 byte di un attributo BLE: le app nuove scrivono
+    // prima {"page":n} e ricevono {"m":[...],"p":n,"pc":pagine}.
     void onRead(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo) override {
         if (!_authenticated) {
             pChar->setValue("{\"err\":\"auth\"}");
             return;
         }
-        String json = melodyListJson();
+        String json = melodyListJson(_melodyListPage);
         pChar->setValue(json.c_str());
     }
 
@@ -538,6 +547,13 @@ class MelodyCallbacks : public NimBLECharacteristicCallbacks {
         std::string val = pChar->getValue();
         JsonDocument doc;
         if (deserializeJson(doc, val.c_str()) != DeserializationError::Ok) return;
+
+        // Pagina restituita dalla prossima lettura
+        if (!doc["page"].isNull()) {
+            int page = doc["page"] | 0;
+            _melodyListPage = (page < 0) ? -1 : page;
+            return;
+        }
 
         uint8_t id   = doc["id"]  | 0;
         uint16_t rep = doc["rep"] | 1;
@@ -549,6 +565,44 @@ class MelodyCallbacks : public NimBLECharacteristicCallbacks {
         _bleNeedsMelodyPlay = true;
 
         Serial.println("BLE Melody: id=" + String(id) + " rep=" + String(rep) + " msg=" + String(msg));
+    }
+};
+
+// --- Sveglie ---
+//   READ  -> {"max":10,"n":<quante>,"k":<k>,"a":{id,on,h,m,d,mel,snz,msg}}   (a = null se non c'e')
+//   WRITE -> {"get":k}  seleziona la k-esima sveglia per la prossima lettura
+//            {"set":{"id":-1|id,"on":true,"h":7,"m":30,"d":62,"mel":3,"snz":false,"msg":""}}
+//            {"del":id}
+//   giorni "d": bit 0 = domenica ... bit 6 = sabato, 0 = una volta
+class AlarmCallbacks : public NimBLECharacteristicCallbacks {
+    void onRead(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo) override {
+        if (!_authenticated) { pChar->setValue("{\"err\":\"auth\"}"); return; }
+        JsonDocument doc;
+        doc["max"] = ALARM_MAX;
+        doc["n"] = alarmCount();
+        doc["k"] = _alarmReadCursor;
+        JsonObject a = doc["a"].to<JsonObject>();
+        if (!alarmToJson(_alarmReadCursor, a)) doc["a"] = nullptr;
+        String json;
+        serializeJson(doc, json);
+        pChar->setValue(json.c_str());
+    }
+
+    void onWrite(NimBLECharacteristic* pChar, NimBLEConnInfo& connInfo) override {
+        if (!_authenticated) return;
+        std::string val = pChar->getValue();
+        JsonDocument doc;
+        if (deserializeJson(doc, val.c_str())) return;
+
+        if (!doc["get"].isNull()) {
+            _alarmReadCursor = doc["get"] | 0;
+        } else if (!doc["set"].isNull()) {
+            int id = alarmSet(doc["set"].as<JsonObjectConst>());
+            Serial.println("BLE: sveglia salvata -> " + String(id));
+        } else if (!doc["del"].isNull()) {
+            alarmDelete(doc["del"] | -1);
+            Serial.println("BLE: sveglia eliminata");
+        }
     }
 };
 
@@ -566,6 +620,9 @@ void bleUpdateStatus() {
     doc["ip"] = WiFi.localIP().toString();
     doc["heap"] = ESP.getFreeHeap();
     doc["ssid"] = config.WIFI_SSID;
+    doc["timeOk"] = alarmTimeValid();         // ora sincronizzata: le sveglie possono suonare
+    doc["melodyPage"] = MELODY_PAGE_SIZE;     // lista melodie leggibile a pagine ({"page":n})
+    doc["alarmMax"] = ALARM_MAX;              // l'app mostra le sveglie
 
     String json;
     serializeJson(doc, json);
@@ -578,6 +635,8 @@ void bleUpdateStatus() {
 class ServerCallbacks : public NimBLEServerCallbacks {
     void onConnect(NimBLEServer* pServer, NimBLEConnInfo& connInfo) override {
         _bleMtu = connInfo.getMTU();
+        _melodyListPage = -1;
+        _alarmReadCursor = 0;
         Serial.println("BLE: client connesso, MTU " + String(_bleMtu));
     }
 
@@ -668,6 +727,10 @@ void bleConfigInit() {
     NimBLECharacteristic* melodyChar = pService->createCharacteristic(
         CHAR_MELODY_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE);
     melodyChar->setCallbacks(new MelodyCallbacks());
+
+    NimBLECharacteristic* alarmChar = pService->createCharacteristic(
+        CHAR_OQ_ALARM_UUID, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE);
+    alarmChar->setCallbacks(new AlarmCallbacks());
 
     pService->start();
 
