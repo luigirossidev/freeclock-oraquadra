@@ -230,6 +230,14 @@ static void handleBleRequests() {
     if (bleConfigNeedsReconnect()) {
         bleConfigClearReconnect();
         Serial.println("BLE: riconnessione WiFi richiesta");
+        if (wifiConnected) {
+            // Cambio rete da connesso: WiFi.disconnect() e' asincrono e subito dopo
+            // lo stato risulta ancora WL_CONNECTED sulla rete vecchia. Un riavvio
+            // riparte pulito con le credenziali nuove (gia' salvate in settings.json).
+            Serial.println("Cambio rete WiFi: riavvio con le nuove credenziali");
+            delay(1000);  // lascia completare la risposta BLE all'app
+            ESP.restart();
+        }
         wifiConnected = false;
         wifiRetryPending = false;
         WiFi.disconnect();
