@@ -3,6 +3,7 @@
 #include "config.h"
 #include "state.h"
 #include "clock_colors.h"
+#include "presets.h"
 
 // ============================================================================
 // PERSISTENZA IMPOSTAZIONI (SPIFFS /settings.json, vedi fc_config.cpp)
@@ -10,7 +11,7 @@
 
 // Salva colore/rainbow correnti per il preset indicato
 void Settings::saveModeSettings(uint8_t mode) {
-    if (mode >= FC_NUM_PRESETS) return;
+    if (mode >= FC_NUM_PRESETS || mode == PRESET_RANDOM_ALL) return;  // il 19 usa i colori del preset estratto
     config.presets[mode].saved   = true;
     config.presets[mode].r       = clockColors.current.r;
     config.presets[mode].g       = clockColors.current.g;
@@ -31,7 +32,7 @@ void Settings::saveModeSettings(uint8_t mode) {
 
 // Carica colore/rainbow salvati per il preset indicato
 void Settings::loadModeSettings(uint8_t mode) {
-    if (mode >= FC_NUM_PRESETS) return;
+    if (mode >= FC_NUM_PRESETS || mode == PRESET_RANDOM_ALL) return;
 
     if (!config.presets[mode].saved) {
         Serial.print("Nessuna impostazione salvata per modalita ");

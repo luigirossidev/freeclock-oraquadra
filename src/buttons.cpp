@@ -92,7 +92,7 @@ void Buttons::check() {
             if (!modeLongDone && (now - modePressStart < LONG_PRESS_TIME)
                 && now - lastAction > DEBOUNCE_TIME) {
 
-                currentPreset = (currentPreset + 1) % 19;
+                currentPreset = (currentPreset + 1) % PRESET_COUNT;
                 Presets::apply(currentPreset);
                 writeConfigurations();
                 Serial.println("Preset -> " + String(currentPreset));

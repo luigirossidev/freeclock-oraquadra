@@ -16,6 +16,45 @@
 #include "effects/effect_pacman.h"
 
 void Presets::apply(uint8_t preset) {
+   if (preset == PRESET_RANDOM_ALL) {
+       applyRandom();
+       return;
+   }
+   applyEffect(preset);
+}
+
+void Presets::onMinuteChange() {
+   if (currentPreset == PRESET_RANDOM_ALL) applyRandom();
+}
+
+// Effetto di ciascun preset 0..18 (come nello switch di applyEffect)
+static const uint8_t PRESET_MODES[PRESET_RANDOM_ALL] = {
+   MODE_SLOW, MODE_FADE, MODE_MATRIX2, MODE_SLOW, MODE_MATRIX2, MODE_MATRIX, MODE_FADE,
+   MODE_SLOW, MODE_MATRIX, MODE_FADE, MODE_FAST, MODE_FAST, MODE_FAST, MODE_TRON,
+   MODE_DROP, MODE_MOTO, MODE_GALAGA, MODE_PACMAN, MODE_DIGITALE
+};
+
+// MATRIX e MATRIX2 a schermo si somigliano: contano come lo stesso effetto
+static uint8_t effectGroup(uint8_t preset) {
+   uint8_t m = PRESET_MODES[preset];
+   return m == MODE_MATRIX2 ? MODE_MATRIX : m;
+}
+
+// Effetto e colori (salvati) di un preset 0..18 a caso, con effetto diverso dal precedente
+void Presets::applyRandom() {
+   static int8_t lastPick = -1;
+   uint8_t pick;
+   do {
+       pick = esp_random() % PRESET_RANDOM_ALL;   // 0..18 (random8 ripete la sequenza a ogni avvio)
+   } while (lastPick >= 0 && effectGroup(pick) == effectGroup(lastPick));
+   lastPick = pick;
+
+   applyEffect(pick);
+   Settings::loadModeSettings(pick);         // colori del preset scelto, non del 19
+   Serial.println("Casuale (tutti): preset " + String(pick));
+}
+
+void Presets::applyEffect(uint8_t preset) {
    // preset / preset
    digitalOverlayActive = false;
    waitingForDigital = false;

@@ -554,6 +554,15 @@ bool currentlySleepTime = TimeUtils::isSleepTime();
        lastUpdate = currentMillis;
    }
 
+   // "Casuale (tutti)": nuovo effetto a ogni minuto. Serve un contatore dedicato:
+   // currentMinute e' gia' aggiornato a inizio loop, il confronto qui sopra
+   // quasi sempre non vede il cambio.
+   static int lastRandomMinute = -1;
+   if (lastRandomMinute != currentMinute) {
+       if (lastRandomMinute >= 0) Presets::onMinuteChange();
+       lastRandomMinute = currentMinute;
+   }
+
     // Applica la luminosità solo se non siamo in modalità sleep
    if (!currentlySleepTime) {
        FastLED.setBrightness(intBrightness);
