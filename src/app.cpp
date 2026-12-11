@@ -414,7 +414,10 @@ static void handleBleRequests() {
     if (bleConfigNeedsMelodyPlay()) {
         MelodyRequest req = bleConfigGetMelody();
         bleConfigClearMelodyPlay();
-        if (!alarmRinging) melodyPlayerEnqueue(req);  // ignorata mentre suona una sveglia
+        if (!alarmRinging) {  // ignorata mentre suona una sveglia
+            if (melodyPlayerIsActive()) melodyPlayerAbort();  // la nuova melodia sostituisce quella in corso
+            melodyPlayerEnqueue(req);
+        }
     }
 
     // Messaggio del jukebox da far scorrere sulla matrice
